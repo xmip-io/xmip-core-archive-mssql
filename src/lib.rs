@@ -35,6 +35,7 @@ use sql::{Dialect, TSQL};
 use transport::Login;
 
 /// What SQL Server does its own way.
+#[derive(Debug)]
 pub struct SqlServer;
 
 impl Database for SqlServer {
@@ -43,7 +44,10 @@ impl Database for SqlServer {
     type Connection = Client;
 
     fn connect(server: &Server) -> Result<Client, ArchiveError> {
-        let login = Login::new(&*server.user, server.password.clone().unwrap_or_default());
+        let login = Login::new(
+            server.user.as_str(),
+            server.password.as_deref().unwrap_or_default(),
+        );
         Client::connect(&server.address, &server.database, &login, server.timeout)
             .map_err(ArchiveError::caused_by)
     }
@@ -148,7 +152,7 @@ mod tests {
             Some("0x7bff".to_string()),
             Some(metadata::encode(&original.metadata)),
         ];
-        let restored = item_from_row::<SqlServer>(&hex, "here").expect("row");
+        let restored = item_from_row::<SqlServer>(hex, "here").expect("row");
         assert_eq!(restored, original);
         let text = vec![
             Some("json".to_string()),
@@ -156,7 +160,7 @@ mod tests {
             Some("plain".to_string()),
             Some(String::new()),
         ];
-        let refused = item_from_row::<SqlServer>(&text, "here").expect_err("not bytes");
+        let refused = item_from_row::<SqlServer>(text, "here").expect_err("not bytes");
         assert!(
             refused.message.contains("binary form"),
             "{}",
@@ -172,7 +176,7 @@ mod tests {
             .with_password("secret")
             .with_table("audit.archive")
             .timing_out_after(secs(2));
-        let receipt = store.archive(original.clone()).expect("archive");
+        let receipt = store.archive(original).expect("archive");
         assert_eq!(
             receipt.location,
             format!("mssql://{address}/orders/audit.archive?id=41")
