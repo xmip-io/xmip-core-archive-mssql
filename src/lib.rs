@@ -74,14 +74,9 @@ mod tests {
     /// A far end that serves `connections` clients in turn: any INSERT is
     /// answered with id 41, any SELECT with the canned row for `held`, and
     /// every statement is reported back.
-    fn far_end(
-        password: Option<&'static str>,
-        held: &ArchiveItem,
-        connections: usize,
-    ) -> (String, JoinHandle<Vec<Event>>) {
+    fn far_end(held: &ArchiveItem, connections: usize) -> (String, JoinHandle<Vec<Event>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address").to_string();
-        let expected = password.map(|password| Login::new("xmip", password));
         let row = [
             Some(held.data_type.clone()),
             Some(held.identifier.clone()),
@@ -91,8 +86,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let mut events = Vec::new();
             for _ in 0..connections {
-                let Ok(session) = Session::accept(&listener, expected.as_ref(), Some(secs(2)))
-                else {
+                let Ok(session) = Session::accept(&listener, None, Some(secs(2))) else {
                     continue;
                 };
                 let canned = [
@@ -171,9 +165,8 @@ mod tests {
     #[test]
     fn an_archived_item_is_one_insert_and_its_receipt_names_the_row() {
         let original = item("json#1");
-        let (address, far_end) = far_end(Some("secret"), &original, 1);
+        let (address, far_end) = far_end(&original, 1);
         let store = SqlArchive::<SqlServer>::new(address.clone(), "orders", "xmip")
-            .with_password("secret")
             .with_table("audit.archive")
             .timing_out_after(secs(2));
         let receipt = store.archive(original).expect("archive");
@@ -196,7 +189,7 @@ mod tests {
     #[test]
     fn the_row_restores_the_item_over_a_second_connection() {
         let original = item("json#2");
-        let (address, far_end) = far_end(None, &original, 2);
+        let (address, far_end) = far_end(&original, 2);
         let store =
             SqlArchive::<SqlServer>::new(address, "orders", "xmip").timing_out_after(secs(2));
         let receipt = store.archive(original.clone()).expect("archive");
@@ -214,14 +207,22 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_password_and_a_wrong_receipt_are_refused() {
-        let (address, far_end) = far_end(Some("secret"), &item("json#3"), 1);
+    fn a_password_without_verified_tls_never_leaves_and_a_wrong_receipt_is_refused() {
+        // Until its login runs over verified TLS (open problem 278), a store
+        // given a password is refused before it connects.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("address").to_string();
         let store = SqlArchive::<SqlServer>::new(address, "orders", "xmip")
-            .with_password("wrong")
+            .with_password("secret")
             .timing_out_after(secs(2));
-        let refused = store.archive(item("json#3")).expect_err("wrong password");
-        assert!(refused.message.contains("18456"), "{refused}");
-        far_end.join().expect("thread");
+        let refused = store.archive(item("json#3")).expect_err("no verified TLS");
+        assert!(
+            refused.message.contains("requires verified TLS"),
+            "{refused}"
+        );
+        let reached = listener.accept().expect_err("nobody connected");
+        assert_eq!(reached.kind(), std::io::ErrorKind::WouldBlock);
         for location in [
             "aws-s3://bucket/key",
             "mssql://host/orders/archive",
