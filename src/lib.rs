@@ -18,11 +18,12 @@
 //! ```sql
 //! CREATE TABLE archive (
 //!     id          bigint IDENTITY PRIMARY KEY,
-//!     data_type   nvarchar(max) NOT NULL,
-//!     identifier  nvarchar(450) NOT NULL,
+//!     data_type   nvarchar(200) COLLATE Latin1_General_100_BIN2 NOT NULL,
+//!     identifier  nvarchar(450) COLLATE Latin1_General_100_BIN2 NOT NULL,
 //!     bytes       varbinary(max) NOT NULL,
 //!     metadata    nvarchar(max) NOT NULL,
-//!     archived_at datetimeoffset NOT NULL
+//!     archived_at datetimeoffset NOT NULL,
+//!     UNIQUE (data_type, identifier)
 //! );
 //! ```
 //!
@@ -32,7 +33,8 @@ use archive::ArchiveError;
 use archive::sql::{Database, Row, Server};
 use mssql::Client;
 use sql::{Dialect, TSQL};
-use transport::Login;
+use transport::presenting::logged_in;
+use transport::{Channel, Login, Presenting};
 
 /// What SQL Server does its own way.
 #[derive(Debug)]
@@ -42,12 +44,13 @@ impl Database for SqlServer {
     const SCHEME: &'static str = "mssql";
     const DIALECT: Dialect = TSQL;
     type Connection = Client;
+    type Identity = Option<Presenting>;
 
-    fn connect(server: &Server) -> Result<Client, ArchiveError> {
-        let login = Login::new(
-            server.user.as_str(),
-            server.password.as_deref().unwrap_or_default(),
-        );
+    fn connect(server: &Server, presenting: &Option<Presenting>) -> Result<Client, ArchiveError> {
+        let login = Login::new(server.user.as_str(), "");
+        let channel = Channel::protected_if(false);
+        let login = logged_in(&login, presenting.as_ref(), &channel, "SQL Server")
+            .map_err(ArchiveError::caused_by)?;
         Client::connect(&server.address, &server.database, &login, server.timeout)
             .map_err(ArchiveError::caused_by)
     }
@@ -69,7 +72,10 @@ mod tests {
     use archive::{ArchiveItem, ArchiveReceipt, ArchiveStore, metadata};
     use mssql::{Answer, Event, Session};
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::thread::JoinHandle;
+    use transport::secured::Kept;
+    use xcore::SecretKind;
 
     /// A far end that serves `connections` clients in turn: any INSERT is
     /// answered with id 41, any SELECT with the canned row for `held`, and
@@ -99,9 +105,13 @@ mod tests {
                 let mut session = session
                     .with_table(&["data_type", "identifier", "bytes", "metadata"], &rows)
                     .answering(|sql| {
-                        sql.starts_with("INSERT").then(|| Answer::Rows {
+                        let insert = sql.starts_with("INSERT");
+                        (insert || sql.starts_with("SELECT id ")).then(|| Answer::Rows {
                             columns: vec!["id".to_string()],
-                            rows: vec![vec![Some("41".to_string())]],
+                            rows: insert
+                                .then(|| vec![Some("41".to_string())])
+                                .into_iter()
+                                .collect(),
                         })
                     });
                 while let Some(event) = session.next_event().expect("event") {
@@ -176,9 +186,13 @@ mod tests {
         );
         assert_eq!(receipt.checksum, None);
         let events = far_end.join().expect("thread");
-        assert_eq!(events.len(), 1, "one statement, then the client closed");
-        let Event::Executed(sql) = &events[0] else {
-            panic!("an INSERT is answered by the closure: {:?}", events[0]);
+        assert_eq!(
+            events.len(),
+            2,
+            "looked for, inserted, then the client closed"
+        );
+        let Event::Executed(sql) = &events[1] else {
+            panic!("an INSERT is answered by the closure: {:?}", events[1]);
         };
         assert!(sql.starts_with("INSERT INTO [audit].[archive] (data_type, identifier, "));
         assert!(sql.contains("OUTPUT INSERTED.id VALUES (N'json', N'json#1', "));
@@ -196,9 +210,9 @@ mod tests {
         let restored = store.restore(&receipt).expect("restore");
         assert_eq!(restored, original, "the row read back is the item");
         let events = far_end.join().expect("thread");
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         assert_eq!(
-            events[1],
+            events[2],
             Event::Selected(
                 "SELECT data_type, identifier, bytes, metadata FROM [archive] WHERE id = 41"
                     .to_string()
@@ -213,8 +227,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
         let address = listener.local_addr().expect("address").to_string();
+        let kept = Arc::new(Kept::default());
+        kept.set("archive", SecretKind::Password, &Kept::drawn());
         let store = SqlArchive::<SqlServer>::new(address, "orders", "xmip")
-            .with_password("secret")
+            .presenting(kept.presenting("archive"))
             .timing_out_after(secs(2));
         let refused = store.archive(item("json#3")).expect_err("no verified TLS");
         assert!(

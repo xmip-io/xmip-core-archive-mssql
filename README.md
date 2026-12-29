@@ -6,7 +6,9 @@ The store is the capability's `archive::sql::SqlArchive`; this crate is its
 `archive::sql::Database`, `SqlServer` — the SQL the server speaks (T-SQL, `sql::TSQL`,
 from `xmip-core-library-sql`) and the connection through
 [xmip-core-transport-mssql](https://github.com/xmip-io/xmip-core-transport-mssql).
-An archive here is `SqlArchive::<SqlServer>::new(server, database, user)`.
+An archive here is `SqlArchive::<SqlServer>::new(server, database, user)`,
+and `presenting` hands it an identity, refused until the login runs over
+verified TLS (open problem 278).
 
 ## Verification
 
